@@ -1,0 +1,17 @@
+# Dependencias
+node_modules/
+# Variables de entorno y credenciales
+.env
+.env.*
+!.env.example
+# Logs y depuración
+logs/
+*.log
+npm-debug.log*
+# Caché y cobertura
+.cache/
+coverage/
+.DS_Store
+Thumbs.db
+# Supabase local (en caso de haber ejecutado supabase init aquí)
+supabase/.temp/
