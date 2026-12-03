@@ -1,76 +1,99 @@
 import { Router } from 'express';
 import { pool } from '../config/db.js';
-import { requireAuth } from '../middleware/auth.js';
+import { authRequired } from '../middleware/auth.js';
 
 const router = Router();
+router.use(authRequired);
 
-// GET /api/sitters?district=Miraflores&service=paseo
-router.get('/', requireAuth, async (req, res) => {
-  const { district, service } = req.query;
-  const conditions = [`u.role = 'cuidador'`, `p.is_available = TRUE`];
-  const values = [];
+// GET /api/sitters?distrito=Miraflores&servicio=paseo
+router.get('/', async (req, res) => {
+  const { distrito, servicio } = req.query;
+  const condiciones = ['p.esta_disponible = TRUE', 'u.esta_activo = TRUE'];
+  const params = [];
 
-  if (district && district.trim() !== '') {
-    values.push(`%${district.trim()}%`);
-    conditions.push(`p.district ILIKE $${values.length}`);
+  if (distrito && distrito.trim() !== '') {
+    condiciones.push('LOWER(p.distrito) = LOWER(?)');
+    params.push(distrito.trim());
   }
-  if (service && service.trim() !== '') {
-    values.push(service.trim());
-    conditions.push(`$${values.length} = ANY(p.services_offered)`);
+
+  if (servicio && ['paseo', 'cuidado_domicilio', 'guarderia'].includes(servicio)) {
+    condiciones.push('JSON_CONTAINS(p.servicios_ofrecidos, ?)');
+    params.push(JSON.stringify(servicio));
   }
 
   try {
-    const query = `
-      SELECT 
-        u.id AS "userId",
-        u.full_name AS "fullName",
-        p.bio,
-        p.years_experience AS "yearsExperience",
-        p.hourly_rate::float AS "hourlyRate",
-        p.district,
-        p.latitude,
-        p.longitude,
-        p.services_offered AS "servicesOffered",
-        COALESCE(ROUND(AVG(c.stars), 1)::float, 5.0) AS "averageRating",
-        COUNT(c.id)::int AS "totalReviews"
-      FROM usuarios u
-      JOIN perfiles_cuidador p ON u.id = p.user_id
-      LEFT JOIN calificaciones c ON u.id = c.ratee_id
-      WHERE ${conditions.join(' AND ')}
-      GROUP BY u.id, p.user_id
-      ORDER BY "averageRating" DESC, p.hourly_rate ASC
-    `;
-    const result = await pool.query(query, values);
-    res.json(result.rows);
+    const [rows] = await pool.query(
+      `SELECT
+        u.id AS usuarioId,
+        u.nombre_completo AS nombreCompleto,
+        p.biografia,
+        p.anos_experiencia AS anosExperiencia,
+        CAST(p.tarifa_hora AS DOUBLE) AS tarifaHora,
+        p.distrito,
+        p.servicios_ofrecidos AS serviciosOfrecidos,
+        COALESCE(ROUND(AVG(c.estrellas), 1), 5.0) AS calificacionPromedio,
+        COUNT(c.id) AS totalResenas
+      FROM perfiles_cuidador p
+      JOIN usuarios u ON u.id = p.usuario_id
+      LEFT JOIN calificaciones c ON c.calificado_id = u.id
+      WHERE ${condiciones.join(' AND ')}
+      GROUP BY u.id, u.nombre_completo, p.biografia, p.anos_experiencia,
+               p.tarifa_hora, p.distrito, p.servicios_ofrecidos
+      ORDER BY calificacionPromedio DESC, p.anos_experiencia DESC`,
+      params
+    );
+
+    const formateado = rows.map(r => ({
+      ...r,
+      calificacionPromedio: Number(r.calificacionPromedio),
+      totalResenas: Number(r.totalResenas)
+    }));
+
+    res.json(formateado);
   } catch {
     res.status(500).json({ error: 'Error al buscar cuidadores' });
   }
 });
 
-// PUT /api/sitters/me (editar perfil profesional del cuidador)
-router.put('/me', requireAuth, async (req, res) => {
-  if (req.user.role !== 'cuidador') {
-    return res.status(403).json({ error: 'Solo cuidadores pueden editar este perfil' });
+// PUT /api/sitters/me
+router.put('/me', async (req, res) => {
+  if (!['cuidador', 'admin'].includes(req.user.rol)) {
+    return res.status(403).json({ error: 'Solo los cuidadores pueden editar este perfil' });
   }
-  const { bio, yearsExperience, hourlyRate, district, servicesOffered, latitude, longitude } = req.body;
+
+  const { biografia, anosExperiencia, tarifaHora, distrito, serviciosOfrecidos } = req.body;
+  if (!Array.isArray(serviciosOfrecidos) || serviciosOfrecidos.length === 0 || Number(tarifaHora) <= 0) {
+    return res.status(400).json({ error: 'Tarifa inválida o servicios vacíos' });
+  }
 
   try {
-    const result = await pool.query(
+    await pool.query(
       `UPDATE perfiles_cuidador
-       SET bio = COALESCE($1, bio),
-           years_experience = COALESCE($2, years_experience),
-           hourly_rate = COALESCE($3, hourly_rate),
-           district = COALESCE($4, district),
-           services_offered = COALESCE($5, services_offered),
-           latitude = COALESCE($6, latitude),
-           longitude = COALESCE($7, longitude)
-       WHERE user_id = $8
-       RETURNING user_id AS "userId", bio, years_experience AS "yearsExperience",
-                 hourly_rate::float AS "hourlyRate", district, latitude, longitude,
-                 services_offered AS "servicesOffered"`,
-      [bio, yearsExperience, hourlyRate, district, servicesOffered, latitude, longitude, req.user.id]
+       SET biografia = ?, anos_experiencia = ?, tarifa_hora = ?,
+           distrito = ?, servicios_ofrecidos = ?
+       WHERE usuario_id = ?`,
+      [
+        biografia || '',
+        Number(anosExperiencia) || 0,
+        Number(tarifaHora),
+        distrito || 'Miraflores',
+        JSON.stringify(serviciosOfrecidos),
+        req.user.id
+      ]
     );
-    res.json(result.rows[0]);
+
+    const [rows] = await pool.query(
+      `SELECT usuario_id AS usuarioId, biografia, anos_experiencia AS anosExperiencia,
+              CAST(tarifa_hora AS DOUBLE) AS tarifaHora, distrito,
+              servicios_ofrecidos AS serviciosOfrecidos
+       FROM perfiles_cuidador WHERE usuario_id = ?`,
+      [req.user.id]
+    );
+
+    if (rows.length === 0) {
+      return res.status(404).json({ error: 'Perfil de cuidador no encontrado' });
+    }
+    res.json(rows[0]);
   } catch {
     res.status(500).json({ error: 'Error al actualizar perfil de cuidador' });
   }

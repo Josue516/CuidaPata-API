@@ -13,5 +13,7 @@ npm-debug.log*
 coverage/
 .DS_Store
 Thumbs.db
-# Supabase local (en caso de haber ejecutado supabase init aquí)
+# Supabase local
 supabase/.temp/
+*.pem
+firebase-service-account.json

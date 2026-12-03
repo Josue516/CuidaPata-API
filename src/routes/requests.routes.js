@@ -1,227 +1,236 @@
 import { Router } from 'express';
 import { pool } from '../config/db.js';
-import { requireAuth } from '../middleware/auth.js';
+import { authRequired } from '../middleware/auth.js';
 
 const router = Router();
+router.use(authRequired);
 
-// Transiciones válidas por estado actual y rol
-const ALLOWED_TRANSITIONS = {
-  pendiente: {
-    aceptado: 'cuidador',
-    rechazado: 'cuidador',
-    cancelado: 'dueno'
-  },
-  aceptado: {
-    en_curso: 'cuidador',
-    cancelado: 'dueno'
-  },
-  en_curso: {
-    completado: 'cuidador'
+// GET /api/requests
+router.get('/', async (req, res) => {
+  let columna = req.user.rol === 'dueno' ? 's.dueno_id' : 's.cuidador_id';
+  if (req.user.rol === 'admin') {
+    columna = req.query.verComo === 'cuidador' ? 's.cuidador_id' : 's.dueno_id';
   }
-};
 
-// GET /api/requests (lista de solicitudes según rol)
-router.get('/', requireAuth, async (req, res) => {
-  const column = req.user.role === 'dueno' ? 's.owner_id' : 's.sitter_id';
   try {
-    const result = await pool.query(
-      `SELECT 
+    const [rows] = await pool.query(
+      `SELECT
         s.id,
-        s.owner_id AS "ownerId",
-        owner_u.full_name AS "ownerName",
-        s.sitter_id AS "sitterId",
-        sitter_u.full_name AS "sitterName",
-        s.pet_id AS "petId",
-        m.name AS "petName",
-        m.species AS "petSpecies",
-        s.service_type AS "serviceType",
-        s.status,
-        to_char(s.scheduled_date AT TIME ZONE 'America/Lima', 'DD/MM/YYYY HH24:MI') AS "scheduledDate",
-        s.scheduled_date AS "scheduledDateISO",
-        s.hours,
-        s.hourly_rate::float AS "hourlyRate",
-        s.subtotal::float AS "subtotal",
-        s.platform_fee::float AS "platformFee",
-        s.sitter_earnings::float AS "sitterEarnings",
-        s.is_paid AS "isPaid",
-        s.notes,
-        (SELECT message FROM actualizaciones a WHERE a.request_id = s.id ORDER BY a.id DESC LIMIT 1) AS "lastTextUpdate"
-       FROM solicitudes s
-       JOIN usuarios owner_u ON s.owner_id = owner_u.id
-       JOIN usuarios sitter_u ON s.sitter_id = sitter_u.id
-       JOIN mascotas m ON s.pet_id = m.id
-       WHERE ${column} = $1
-       ORDER BY s.id DESC`,
+        s.dueno_id AS duenoId,
+        du.nombre_completo AS nombreDueno,
+        s.cuidador_id AS cuidadorId,
+        cu.nombre_completo AS nombreCuidador,
+        s.mascota_id AS mascotaId,
+        m.nombre AS nombreMascota,
+        m.especie AS especieMascota,
+        s.tipo_servicio AS tipoServicio,
+        s.estado,
+        DATE_FORMAT(s.fecha_programada, '%d/%m/%Y %H:%i') AS fechaProgramada,
+        DATE_FORMAT(s.fecha_programada, '%Y-%m-%dT%H:%i:%sZ') AS fechaProgramadaISO,
+        s.horas,
+        CAST(s.tarifa_hora AS DOUBLE) AS tarifaHora,
+        CAST(s.subtotal AS DOUBLE) AS subtotal,
+        CAST(s.comision_plataforma AS DOUBLE) AS comisionPlataforma,
+        CAST(s.ganancia_cuidador AS DOUBLE) AS gananciaCuidador,
+        IF(s.esta_pagado = 1, TRUE, FALSE) AS estaPagado,
+        s.notas,
+        (
+          SELECT a.mensaje FROM actualizaciones a
+          WHERE a.solicitud_id = s.id
+          ORDER BY a.id DESC LIMIT 1
+        ) AS ultimaActualizacionTexto
+      FROM solicitudes s
+      JOIN usuarios du ON du.id = s.dueno_id
+      JOIN usuarios cu ON cu.id = s.cuidador_id
+      JOIN mascotas m ON m.id = s.mascota_id
+      WHERE ${columna} = ?
+      ORDER BY s.id DESC`,
       [req.user.id]
     );
-    res.json(result.rows);
+
+    res.json(rows.map(r => ({ ...r, estaPagado: Boolean(r.estaPagado) })));
   } catch {
-    res.status(500).json({ error: 'Error al listar solicitudes' });
+    res.status(500).json({ error: 'Error al obtener solicitudes' });
   }
 });
 
-// GET /api/requests/:id/updates (historial de texto de una solicitud)
-router.get('/:id/updates', requireAuth, async (req, res) => {
-  try {
-    const result = await pool.query(
-      `SELECT id, request_id AS "requestId", message, created_at AS "createdAt"
-       FROM actualizaciones WHERE request_id = $1 ORDER BY id ASC`,
-      [req.params.id]
-    );
-    res.json(result.rows);
-  } catch {
-    res.status(500).json({ error: 'Error al obtener actualizaciones' });
-  }
-});
-
-// POST /api/requests (Dueño crea solicitud y calcula 15% comisión)
-router.post('/', requireAuth, async (req, res) => {
-  if (req.user.role !== 'dueno') {
+// POST /api/requests
+router.post('/', async (req, res) => {
+  if (!['dueno', 'admin'].includes(req.user.rol)) {
     return res.status(403).json({ error: 'Solo los dueños pueden crear solicitudes' });
   }
-  const { sitterId, petId, serviceType, scheduledDate, hours, notes } = req.body;
-  const parsedHours = Number(hours);
 
-  if (!sitterId || !petId || !['paseo', 'cuidado_domicilio', 'guarderia'].includes(serviceType) || parsedHours < 1) {
-    return res.status(400).json({ error: 'Parámetros de solicitud inválidos' });
+  const { cuidadorId, mascotaId, tipoServicio, fechaProgramada, horas, notas } = req.body;
+  const horasNum = Number(horas);
+  if (!cuidadorId || !mascotaId || !['paseo', 'cuidado_domicilio', 'guarderia'].includes(tipoServicio) || horasNum < 1 || horasNum > 24) {
+    return res.status(400).json({ error: 'Datos de solicitud inválidos' });
   }
 
   try {
-    const sitterRes = await pool.query('SELECT hourly_rate FROM perfiles_cuidador WHERE user_id = $1', [sitterId]);
-    if (sitterRes.rows.length === 0) {
-      return res.status(404).json({ error: 'Cuidador no encontrado' });
+    const [cuidadorRes] = await pool.query(
+      'SELECT tarifa_hora FROM perfiles_cuidador WHERE usuario_id = ? AND esta_disponible = TRUE',
+      [cuidadorId]
+    );
+    if (cuidadorRes.length === 0) {
+      return res.status(404).json({ error: 'Cuidador no disponible' });
     }
 
-    const hourlyRate = Number(sitterRes.rows[0].hourly_rate);
-    const subtotal = Number((hourlyRate * parsedHours).toFixed(2));
-    const platformFee = Number((subtotal * 0.15).toFixed(2));
-    const sitterEarnings = Number((subtotal - platformFee).toFixed(2));
+    const tarifaHora = Number(cuidadorRes[0].tarifa_hora);
+    const subtotal = Number((tarifaHora * horasNum).toFixed(2));
+    const comisionPlataforma = Number((subtotal * 0.15).toFixed(2));
+    const gananciaCuidador = Number((subtotal - comisionPlataforma).toFixed(2));
 
-    const validDate = scheduledDate && !isNaN(Date.parse(scheduledDate))
-      ? new Date(scheduledDate).toISOString()
-      : new Date().toISOString();
+    const fechaObj = new Date(fechaProgramada);
+    if (isNaN(fechaObj.getTime())) {
+      return res.status(400).json({ error: 'Formato de fecha inválido' });
+    }
+    const fechaMysql = fechaObj.toISOString().slice(0, 19).replace('T', ' ');
 
-    const insert = await pool.query(
+    const [insertRes] = await pool.query(
       `INSERT INTO solicitudes (
-        owner_id, sitter_id, pet_id, service_type, status, scheduled_date,
-        hours, hourly_rate, subtotal, platform_fee, sitter_earnings, notes
-      ) VALUES ($1, $2, $3, $4, 'pendiente', $5, $6, $7, $8, $9, $10, $11)
-      RETURNING id`,
-      [req.user.id, sitterId, petId, serviceType, validDate, parsedHours, hourlyRate, subtotal, platformFee, sitterEarnings, notes || '']
+        dueno_id, cuidador_id, mascota_id, tipo_servicio, fecha_programada,
+        horas, tarifa_hora, subtotal, comision_plataforma, ganancia_cuidador, notas
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [req.user.id, cuidadorId, mascotaId, tipoServicio, fechaMysql, horasNum, tarifaHora, subtotal, comisionPlataforma, gananciaCuidador, notas || '']
     );
 
     res.status(201).json({
-      id: insert.rows[0].id,
-      status: 'pendiente',
-      hourlyRate,
-      hours: parsedHours,
+      id: insertRes.insertId,
+      estado: 'pendiente',
+      tarifaHora,
+      horas: horasNum,
       subtotal,
-      platformFee,
-      sitterEarnings
+      comisionPlataforma,
+      gananciaCuidador
     });
   } catch (err) {
-    console.error('Error POST /api/requests:', err.message);
+    if (err.code === 'ER_NO_REFERENCED_ROW_2') {
+      return res.status(400).json({ error: 'La mascota no existe o no pertenece al dueño autenticado' });
+    }
     res.status(500).json({ error: 'Error al crear solicitud' });
   }
 });
 
-// PATCH /api/requests/:id/status (Máquina de estados)
-router.patch('/:id/status', requireAuth, async (req, res) => {
-  const { status: nextStatus } = req.body;
+// PATCH /api/requests/:id/status
+router.patch('/:id/status', async (req, res) => {
+  const { estado } = req.body;
   try {
-    const currentRes = await pool.query('SELECT * FROM solicitudes WHERE id = $1', [req.params.id]);
-    const current = currentRes.rows[0];
-    if (!current) return res.status(404).json({ error: 'Solicitud no encontrada' });
+    const [currentRes] = await pool.query('SELECT * FROM solicitudes WHERE id = ?', [req.params.id]);
+    const actual = currentRes[0];
+    if (!actual) return res.status(404).json({ error: 'Solicitud no encontrada' });
 
-    if (current.owner_id !== req.user.id && current.sitter_id !== req.user.id) {
-      return res.status(403).json({ error: 'No autorizado para esta solicitud' });
+    const esDueno = actual.dueno_id === req.user.id;
+    const esCuidador = actual.cuidador_id === req.user.id;
+
+    let permitido = false;
+    if (esCuidador && actual.estado === 'pendiente' && ['aceptado', 'rechazado'].includes(estado)) permitido = true;
+    if (esCuidador && actual.estado === 'aceptado' && estado === 'en_curso') permitido = true;
+    if (esCuidador && actual.estado === 'en_curso' && estado === 'completado') permitido = true;
+    if (esDueno && ['pendiente', 'aceptado'].includes(actual.estado) && estado === 'cancelado') permitido = true;
+
+    if (!permitido) {
+      return res.status(400).json({ error: `Transición no permitida de ${actual.estado} a ${estado}` });
     }
 
-    const validNext = ALLOWED_TRANSITIONS[current.status];
-    if (!validNext || validNext[nextStatus] !== req.user.role) {
-      return res.status(400).json({
-        error: `Transición inválida: de '${current.status}' a '${nextStatus}' para rol '${req.user.role}'`
-      });
-    }
-
-    await pool.query('UPDATE solicitudes SET status = $1 WHERE id = $2', [nextStatus, current.id]);
-    res.json({ id: current.id, status: nextStatus });
+    await pool.query('UPDATE solicitudes SET estado = ? WHERE id = ?', [estado, req.params.id]);
+    res.json({ id: Number(req.params.id), estado });
   } catch {
-    res.status(500).json({ error: 'Error al cambiar estado' });
+    res.status(500).json({ error: 'Error al actualizar estado' });
   }
 });
 
-// POST /api/requests/:id/updates (Actualización solo texto cuando está 'en_curso')
-router.post('/:id/updates', requireAuth, async (req, res) => {
-  const { message } = req.body;
-  if (!message || message.trim().length < 2) {
-    return res.status(400).json({ error: 'El mensaje de actualización es obligatorio' });
-  }
-
+// GET /api/requests/:id/updates
+router.get('/:id/updates', async (req, res) => {
   try {
-    const reqRes = await pool.query('SELECT * FROM solicitudes WHERE id = $1', [req.params.id]);
-    const serviceReq = reqRes.rows[0];
-    if (!serviceReq) return res.status(404).json({ error: 'Solicitud no encontrada' });
-    if (serviceReq.sitter_id !== req.user.id) return res.status(403).json({ error: 'Solo el cuidador asignado envía actualizaciones' });
-    if (serviceReq.status !== 'en_curso') {
-      return res.status(400).json({ error: 'Solo se pueden enviar actualizaciones cuando el servicio está en curso' });
-    }
-
-    const inserted = await pool.query(
-      `INSERT INTO actualizaciones (request_id, message)
-       VALUES ($1, $2)
-       RETURNING id, request_id AS "requestId", message, created_at AS "createdAt"`,
-      [serviceReq.id, message.trim()]
+    const [rows] = await pool.query(
+      `SELECT id, solicitud_id AS solicitudId, mensaje, fecha_creacion AS fechaCreacion
+       FROM actualizaciones WHERE solicitud_id = ? ORDER BY id ASC`,
+      [req.params.id]
     );
-    res.status(201).json(inserted.rows[0]);
+    res.json(rows);
   } catch {
-    res.status(500).json({ error: 'Error al guardar actualización' });
+    res.status(500).json({ error: 'Error al listar actualizaciones' });
   }
 });
 
-// POST /api/requests/:id/pay (Liquidación de pago simulado al estar 'completado')
-router.post('/:id/pay', requireAuth, async (req, res) => {
+// POST /api/requests/:id/updates (SOLO TEXTO)
+router.post('/:id/updates', async (req, res) => {
+  const { mensaje } = req.body;
+  if (!mensaje || !mensaje.trim()) {
+    return res.status(400).json({ error: 'El mensaje de texto es obligatorio' });
+  }
+
   try {
-    const reqRes = await pool.query('SELECT * FROM solicitudes WHERE id = $1', [req.params.id]);
-    const serviceReq = reqRes.rows[0];
-    if (!serviceReq) return res.status(404).json({ error: 'Solicitud no encontrada' });
-    if (serviceReq.owner_id !== req.user.id) return res.status(403).json({ error: 'Solo el dueño liquida el pago' });
-    if (serviceReq.status !== 'completado') {
-      return res.status(400).json({ error: 'El servicio debe estar completado antes de pagar' });
+    const [reqCheck] = await pool.query(
+      'SELECT cuidador_id, estado FROM solicitudes WHERE id = ?',
+      [req.params.id]
+    );
+    if (reqCheck.length === 0) return res.status(404).json({ error: 'Solicitud no encontrada' });
+    if (reqCheck[0].cuidador_id !== req.user.id || reqCheck[0].estado !== 'en_curso') {
+      return res.status(403).json({ error: 'Solo el cuidador asignado puede enviar texto durante un servicio en curso' });
     }
 
-    await pool.query('UPDATE solicitudes SET is_paid = TRUE WHERE id = $1', [serviceReq.id]);
-    res.json({ id: serviceReq.id, isPaid: true });
+    const [insertRes] = await pool.query(
+      'INSERT INTO actualizaciones (solicitud_id, mensaje) VALUES (?, ?)',
+      [req.params.id, mensaje.trim()]
+    );
+
+    const [inserted] = await pool.query(
+      'SELECT id, solicitud_id AS solicitudId, mensaje, fecha_creacion AS fechaCreacion FROM actualizaciones WHERE id = ?',
+      [insertRes.insertId]
+    );
+    res.status(201).json(inserted[0]);
+  } catch {
+    res.status(500).json({ error: 'Error al registrar actualización' });
+  }
+});
+
+// POST /api/requests/:id/pay
+router.post('/:id/pay', async (req, res) => {
+  try {
+    const [updRes] = await pool.query(
+      `UPDATE solicitudes SET esta_pagado = TRUE
+       WHERE id = ? AND dueno_id = ? AND estado = 'completado'`,
+      [req.params.id, req.user.id]
+    );
+    if (updRes.affectedRows === 0) {
+      return res.status(400).json({ error: 'Solo se pueden pagar servicios completados por su dueño' });
+    }
+    res.json({ id: Number(req.params.id), estaPagado: true });
   } catch {
     res.status(500).json({ error: 'Error al procesar pago simulado' });
   }
 });
 
-// POST /api/requests/:id/rate (Calificación mutua 1 a 5 estrellas)
-router.post('/:id/rate', requireAuth, async (req, res) => {
-  const { stars, comment } = req.body;
-  const parsedStars = Number(stars);
-  if (parsedStars < 1 || parsedStars > 5) {
-    return res.status(400).json({ error: 'La calificación debe ser entre 1 y 5 estrellas' });
+// POST /api/requests/:id/rate
+router.post('/:id/rate', async (req, res) => {
+  const estrellas = Number(req.body.estrellas);
+  const comentario = req.body.comentario || '';
+  if (estrellas < 1 || estrellas > 5) {
+    return res.status(400).json({ error: 'La calificación debe estar entre 1 y 5 estrellas' });
   }
 
   try {
-    const reqRes = await pool.query('SELECT * FROM solicitudes WHERE id = $1', [req.params.id]);
-    const serviceReq = reqRes.rows[0];
-    if (!serviceReq) return res.status(404).json({ error: 'Solicitud no encontrada' });
-    if (serviceReq.status !== 'completado') {
-      return res.status(400).json({ error: 'Solo se califica un servicio completado' });
+    const [reqRows] = await pool.query('SELECT * FROM solicitudes WHERE id = ?', [req.params.id]);
+    const item = reqRows[0];
+    if (!item || item.estado !== 'completado') {
+      return res.status(400).json({ error: 'Solo se califican servicios completados' });
     }
 
-    const rateeId = req.user.id === serviceReq.owner_id ? serviceReq.sitter_id : serviceReq.owner_id;
+    let calificadoId = null;
+    if (item.dueno_id === req.user.id) calificadoId = item.cuidador_id;
+    else if (item.cuidador_id === req.user.id) calificadoId = item.dueno_id;
+    else return res.status(403).json({ error: 'No perteneces a esta solicitud' });
+
     await pool.query(
-      `INSERT INTO calificaciones (request_id, rater_id, ratee_id, stars, comment)
-       VALUES ($1, $2, $3, $4, $5)`,
-      [serviceReq.id, req.user.id, rateeId, parsedStars, comment || '']
+      `INSERT INTO calificaciones (solicitud_id, calificador_id, calificado_id, estrellas, comentario)
+       VALUES (?, ?, ?, ?, ?)`,
+      [req.params.id, req.user.id, calificadoId, estrellas, comentario.trim()]
     );
-    res.status(201).json({ rated: true, stars: parsedStars });
+
+    res.status(201).json({ calificado: true, estrellas });
   } catch (err) {
-    if (err.code === '23505') {
+    if (err.code === 'ER_DUP_ENTRY') {
       return res.status(409).json({ error: 'Ya calificaste este servicio' });
     }
     res.status(500).json({ error: 'Error al registrar calificación' });
