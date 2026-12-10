@@ -33,6 +33,7 @@ router.get('/', async (req, res) => {
         CAST(s.comision_plataforma AS DOUBLE) AS comisionPlataforma,
         CAST(s.ganancia_cuidador AS DOUBLE) AS gananciaCuidador,
         IF(s.esta_pagado = 1, TRUE, FALSE) AS estaPagado,
+        s.estado_pago AS estadoPago,
         s.notas,
         (
           SELECT a.mensaje FROM actualizaciones a
@@ -49,12 +50,13 @@ router.get('/', async (req, res) => {
     );
 
     res.json(rows.map(r => ({ ...r, estaPagado: Boolean(r.estaPagado) })));
-  } catch {
+  } catch (err) {
+    console.error('Error GET /api/requests:', err);
     res.status(500).json({ error: 'Error al obtener solicitudes' });
   }
 });
 
-// POST /api/requests
+// POST /api/requests (Crea la solicitud con pago retenido en custodia)
 router.post('/', async (req, res) => {
   if (!['dueno', 'admin'].includes(req.user.rol)) {
     return res.status(403).json({ error: 'Solo los dueños pueden crear solicitudes' });
@@ -89,14 +91,17 @@ router.post('/', async (req, res) => {
     const [insertRes] = await pool.query(
       `INSERT INTO solicitudes (
         dueno_id, cuidador_id, mascota_id, tipo_servicio, fecha_programada,
-        horas, tarifa_hora, subtotal, comision_plataforma, ganancia_cuidador, notas
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        horas, tarifa_hora, subtotal, comision_plataforma, ganancia_cuidador,
+        esta_pagado, estado_pago, notas
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, TRUE, 'retenido', ?)`,
       [req.user.id, cuidadorId, mascotaId, tipoServicio, fechaMysql, horasNum, tarifaHora, subtotal, comisionPlataforma, gananciaCuidador, notas || '']
     );
 
     res.status(201).json({
       id: insertRes.insertId,
       estado: 'pendiente',
+      estaPagado: true,
+      estadoPago: 'retenido',
       tarifaHora,
       horas: horasNum,
       subtotal,
@@ -107,11 +112,12 @@ router.post('/', async (req, res) => {
     if (err.code === 'ER_NO_REFERENCED_ROW_2') {
       return res.status(400).json({ error: 'La mascota no existe o no pertenece al dueño autenticado' });
     }
+    console.error('Error POST /api/requests:', err);
     res.status(500).json({ error: 'Error al crear solicitud' });
   }
 });
 
-// PATCH /api/requests/:id/status
+// PATCH /api/requests/:id/status (Gestiona transición y libera/reembolsa el pago retenido)
 router.patch('/:id/status', async (req, res) => {
   const { estado } = req.body;
   try {
@@ -132,9 +138,31 @@ router.patch('/:id/status', async (req, res) => {
       return res.status(400).json({ error: `Transición no permitida de ${actual.estado} a ${estado}` });
     }
 
-    await pool.query('UPDATE solicitudes SET estado = ? WHERE id = ?', [estado, req.params.id]);
-    res.json({ id: Number(req.params.id), estado });
-  } catch {
+    // Calcular nuevo estado financiero según el resultado del servicio
+    let nuevoEstadoPago = actual.estado_pago || 'retenido';
+    let nuevoEstaPagado = Boolean(actual.esta_pagado);
+
+    if (estado === 'rechazado' || estado === 'cancelado') {
+      nuevoEstadoPago = 'reembolsado';
+      nuevoEstaPagado = false;
+    } else if (estado === 'completado') {
+      nuevoEstadoPago = 'liberado';
+      nuevoEstaPagado = true;
+    }
+
+    await pool.query(
+      'UPDATE solicitudes SET estado = ?, estado_pago = ?, esta_pagado = ? WHERE id = ?',
+      [estado, nuevoEstadoPago, nuevoEstaPagado, req.params.id]
+    );
+
+    res.json({
+      id: Number(req.params.id),
+      estado,
+      estaPagado: nuevoEstaPagado,
+      estadoPago: nuevoEstadoPago
+    });
+  } catch (err) {
+    console.error('Error PATCH /api/requests/:id/status:', err);
     res.status(500).json({ error: 'Error al actualizar estado' });
   }
 });
@@ -185,20 +213,23 @@ router.post('/:id/updates', async (req, res) => {
   }
 });
 
-// POST /api/requests/:id/pay
+// POST /api/requests/:id/pay (Respaldo compatible con el nuevo flujo de pago retenido)
 router.post('/:id/pay', async (req, res) => {
   try {
-    const [updRes] = await pool.query(
-      `UPDATE solicitudes SET esta_pagado = TRUE
-       WHERE id = ? AND dueno_id = ? AND estado = 'completado'`,
+    const [rows] = await pool.query(
+      'SELECT id, esta_pagado AS estaPagado, estado_pago AS estadoPago FROM solicitudes WHERE id = ? AND dueno_id = ?',
       [req.params.id, req.user.id]
     );
-    if (updRes.affectedRows === 0) {
-      return res.status(400).json({ error: 'Solo se pueden pagar servicios completados por su dueño' });
+    if (rows.length === 0) {
+      return res.status(404).json({ error: 'Solicitud no encontrada' });
     }
-    res.json({ id: Number(req.params.id), estaPagado: true });
+    res.json({
+      id: Number(req.params.id),
+      estaPagado: Boolean(rows[0].estaPagado),
+      estadoPago: rows[0].estadoPago
+    });
   } catch {
-    res.status(500).json({ error: 'Error al procesar pago simulado' });
+    res.status(500).json({ error: 'Error al consultar estado de pago' });
   }
 });
 
