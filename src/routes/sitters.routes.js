@@ -5,97 +5,129 @@ import { authRequired } from '../middleware/auth.js';
 const router = Router();
 router.use(authRequired);
 
-// GET /api/sitters?distrito=Miraflores&servicio=paseo
+// GET /api/sitters (Listar cuidadores disponibles)
 router.get('/', async (req, res) => {
   const { distrito, servicio } = req.query;
-  const condiciones = ['p.esta_disponible = TRUE', 'u.esta_activo = TRUE'];
-  const params = [];
-
-  if (distrito && distrito.trim() !== '') {
-    condiciones.push('LOWER(p.distrito) = LOWER(?)');
-    params.push(distrito.trim());
-  }
-
-  if (servicio && ['paseo', 'cuidado_domicilio', 'guarderia'].includes(servicio)) {
-    condiciones.push('JSON_CONTAINS(p.servicios_ofrecidos, ?)');
-    params.push(JSON.stringify(servicio));
-  }
 
   try {
+    let sql = `
+      SELECT
+        p.usuario_id AS usuarioId,
+        u.nombre_completo AS nombreCompleto,
+        u.correo,
+        p.biografia,
+        p.anos_experiencia AS anosExperiencia,
+        CAST(p.tarifa_hora AS DOUBLE) AS tarifaHora,
+        p.distrito,
+        p.servicios_ofrecidos AS serviciosOfrecidos,
+        IF(p.esta_disponible = 1, TRUE, FALSE) AS estaDisponible,
+        COALESCE((SELECT ROUND(AVG(c.estrellas), 1) FROM calificaciones c WHERE c.calificado_id = u.id), 5.0) AS calificacionPromedio,
+        (SELECT COUNT(*) FROM calificaciones c WHERE c.calificado_id = u.id) AS totalResenas
+      FROM perfiles_cuidador p
+      JOIN usuarios u ON u.id = p.usuario_id
+      WHERE p.esta_disponible = TRUE AND u.esta_activo = TRUE
+    `;
+    const params = [];
+
+    // Ocultar el propio perfil a cuidadores normales, pero permitirlo al admin para pruebas
+    if (req.user.rol !== 'admin') {
+      sql += ' AND u.id != ?';
+      params.push(req.user.id);
+    }
+
+    if (distrito && distrito.trim() !== '' && distrito.trim().toLowerCase() !== 'todos') {
+      sql += ' AND LOWER(p.distrito) = LOWER(?)';
+      params.push(distrito.trim());
+    }
+
+    if (servicio && servicio.trim() !== '' && servicio.trim().toLowerCase() !== 'todos') {
+      sql += ' AND FIND_IN_SET(?, p.servicios_ofrecidos) > 0';
+      params.push(servicio.trim());
+    }
+
+    sql += ' ORDER BY calificacionPromedio DESC, p.usuario_id DESC';
+
+    const [rows] = await pool.query(sql, params);
+
+    const formateados = rows.map(r => ({
+      ...r,
+      estaDisponible: Boolean(r.estaDisponible),
+      calificacionPromedio: Number(r.calificacionPromedio),
+      totalResenas: Number(r.totalResenas),
+      serviciosOfrecidos: Array.isArray(r.serviciosOfrecidos)
+        ? r.serviciosOfrecidos
+        : String(r.serviciosOfrecidos || '').split(',').map(s => s.trim()).filter(Boolean)
+    }));
+
+    res.json(formateados);
+  } catch (err) {
+    console.error('Error GET /api/sitters:', err);
+    res.status(500).json({ error: 'Error al listar cuidadores' });
+  }
+});
+
+// PUT /api/sitters/me (Crear o actualizar perfil de cuidador)
+router.put('/me', async (req, res) => {
+  if (!['cuidador', 'admin'].includes(req.user.rol)) {
+    return res.status(403).json({ error: 'No autorizado para editar perfil de cuidador' });
+  }
+
+  const { biografia, anosExperiencia, tarifaHora, distrito, serviciosOfrecidos } = req.body;
+  const tarifaNum = Number(tarifaHora);
+  const expNum = Number(anosExperiencia) || 0;
+
+  if (isNaN(tarifaNum) || tarifaNum <= 0) {
+    return res.status(400).json({ error: 'La tarifa por hora debe ser mayor a 0' });
+  }
+
+  if (!Array.isArray(serviciosOfrecidos) || serviciosOfrecidos.length === 0) {
+    return res.status(400).json({ error: 'Debes seleccionar al menos un servicio' });
+  }
+
+  const serviciosCsv = serviciosOfrecidos.join(',');
+  const distritoLimpio = (distrito || 'Miraflores').trim();
+  const bioLimpia = (biografia || '').trim();
+
+  try {
+    await pool.query(
+      `INSERT INTO perfiles_cuidador (
+        usuario_id, biografia, anos_experiencia, tarifa_hora, distrito, servicios_ofrecidos, esta_disponible
+      ) VALUES (?, ?, ?, ?, ?, ?, TRUE)
+      ON DUPLICATE KEY UPDATE
+        biografia = VALUES(biografia),
+        anos_experiencia = VALUES(anos_experiencia),
+        tarifa_hora = VALUES(tarifa_hora),
+        distrito = VALUES(distrito),
+        servicios_ofrecidos = VALUES(servicios_ofrecidos),
+        esta_disponible = TRUE`,
+      [req.user.id, bioLimpia, expNum, tarifaNum, distritoLimpio, serviciosCsv]
+    );
+
     const [rows] = await pool.query(
       `SELECT
-        u.id AS usuarioId,
+        p.usuario_id AS usuarioId,
         u.nombre_completo AS nombreCompleto,
         p.biografia,
         p.anos_experiencia AS anosExperiencia,
         CAST(p.tarifa_hora AS DOUBLE) AS tarifaHora,
         p.distrito,
         p.servicios_ofrecidos AS serviciosOfrecidos,
-        COALESCE(ROUND(AVG(c.estrellas), 1), 5.0) AS calificacionPromedio,
-        COUNT(c.id) AS totalResenas
+        IF(p.esta_disponible = 1, TRUE, FALSE) AS estaDisponible
       FROM perfiles_cuidador p
       JOIN usuarios u ON u.id = p.usuario_id
-      LEFT JOIN calificaciones c ON c.calificado_id = u.id
-      WHERE ${condiciones.join(' AND ')}
-      GROUP BY u.id, u.nombre_completo, p.biografia, p.anos_experiencia,
-               p.tarifa_hora, p.distrito, p.servicios_ofrecidos
-      ORDER BY calificacionPromedio DESC, p.anos_experiencia DESC`,
-      params
-    );
-
-    const formateado = rows.map(r => ({
-      ...r,
-      calificacionPromedio: Number(r.calificacionPromedio),
-      totalResenas: Number(r.totalResenas)
-    }));
-
-    res.json(formateado);
-  } catch {
-    res.status(500).json({ error: 'Error al buscar cuidadores' });
-  }
-});
-
-// PUT /api/sitters/me
-router.put('/me', async (req, res) => {
-  if (!['cuidador', 'admin'].includes(req.user.rol)) {
-    return res.status(403).json({ error: 'Solo los cuidadores pueden editar este perfil' });
-  }
-
-  const { biografia, anosExperiencia, tarifaHora, distrito, serviciosOfrecidos } = req.body;
-  if (!Array.isArray(serviciosOfrecidos) || serviciosOfrecidos.length === 0 || Number(tarifaHora) <= 0) {
-    return res.status(400).json({ error: 'Tarifa inválida o servicios vacíos' });
-  }
-
-  try {
-    await pool.query(
-      `UPDATE perfiles_cuidador
-       SET biografia = ?, anos_experiencia = ?, tarifa_hora = ?,
-           distrito = ?, servicios_ofrecidos = ?
-       WHERE usuario_id = ?`,
-      [
-        biografia || '',
-        Number(anosExperiencia) || 0,
-        Number(tarifaHora),
-        distrito || 'Miraflores',
-        JSON.stringify(serviciosOfrecidos),
-        req.user.id
-      ]
-    );
-
-    const [rows] = await pool.query(
-      `SELECT usuario_id AS usuarioId, biografia, anos_experiencia AS anosExperiencia,
-              CAST(tarifa_hora AS DOUBLE) AS tarifaHora, distrito,
-              servicios_ofrecidos AS serviciosOfrecidos
-       FROM perfiles_cuidador WHERE usuario_id = ?`,
+      WHERE p.usuario_id = ?`,
       [req.user.id]
     );
 
-    if (rows.length === 0) {
-      return res.status(404).json({ error: 'Perfil de cuidador no encontrado' });
-    }
-    res.json(rows[0]);
-  } catch {
-    res.status(500).json({ error: 'Error al actualizar perfil de cuidador' });
+    const perfil = rows[0];
+    res.json({
+      ...perfil,
+      estaDisponible: Boolean(perfil.estaDisponible),
+      serviciosOfrecidos: String(perfil.serviciosOfrecidos || '').split(',').map(s => s.trim()).filter(Boolean)
+    });
+  } catch (err) {
+    console.error('Error PUT /api/sitters/me:', err);
+    res.status(500).json({ error: 'Error al guardar perfil de cuidador' });
   }
 });
 
