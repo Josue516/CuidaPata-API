@@ -5,6 +5,17 @@ import { authRequired } from '../middleware/auth.js';
 const router = Router();
 router.use(authRequired);
 
+function parsearServicios(valor) {
+  if (Array.isArray(valor)) return valor;
+  if (!valor) return [];
+  try {
+    const parsed = JSON.parse(valor);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return String(valor).split(',').map(s => s.trim()).filter(Boolean);
+  }
+}
+
 // GET /api/sitters (Listar cuidadores disponibles)
 router.get('/', async (req, res) => {
   const { distrito, servicio } = req.query;
@@ -29,7 +40,7 @@ router.get('/', async (req, res) => {
     `;
     const params = [];
 
-    // Ocultar el propio perfil a cuidadores normales, pero permitirlo al admin para pruebas
+    // Permitir que el admin se vea a sí mismo en pruebas
     if (req.user.rol !== 'admin') {
       sql += ' AND u.id != ?';
       params.push(req.user.id);
@@ -41,7 +52,7 @@ router.get('/', async (req, res) => {
     }
 
     if (servicio && servicio.trim() !== '' && servicio.trim().toLowerCase() !== 'todos') {
-      sql += ' AND FIND_IN_SET(?, p.servicios_ofrecidos) > 0';
+      sql += ' AND JSON_CONTAINS(p.servicios_ofrecidos, JSON_QUOTE(?))';
       params.push(servicio.trim());
     }
 
@@ -54,9 +65,7 @@ router.get('/', async (req, res) => {
       estaDisponible: Boolean(r.estaDisponible),
       calificacionPromedio: Number(r.calificacionPromedio),
       totalResenas: Number(r.totalResenas),
-      serviciosOfrecidos: Array.isArray(r.serviciosOfrecidos)
-        ? r.serviciosOfrecidos
-        : String(r.serviciosOfrecidos || '').split(',').map(s => s.trim()).filter(Boolean)
+      serviciosOfrecidos: parsearServicios(r.serviciosOfrecidos)
     }));
 
     res.json(formateados);
@@ -84,7 +93,7 @@ router.put('/me', async (req, res) => {
     return res.status(400).json({ error: 'Debes seleccionar al menos un servicio' });
   }
 
-  const serviciosCsv = serviciosOfrecidos.join(',');
+  const serviciosJson = JSON.stringify(serviciosOfrecidos);
   const distritoLimpio = (distrito || 'Miraflores').trim();
   const bioLimpia = (biografia || '').trim();
 
@@ -100,7 +109,7 @@ router.put('/me', async (req, res) => {
         distrito = VALUES(distrito),
         servicios_ofrecidos = VALUES(servicios_ofrecidos),
         esta_disponible = TRUE`,
-      [req.user.id, bioLimpia, expNum, tarifaNum, distritoLimpio, serviciosCsv]
+      [req.user.id, bioLimpia, expNum, tarifaNum, distritoLimpio, serviciosJson]
     );
 
     const [rows] = await pool.query(
@@ -123,7 +132,7 @@ router.put('/me', async (req, res) => {
     res.json({
       ...perfil,
       estaDisponible: Boolean(perfil.estaDisponible),
-      serviciosOfrecidos: String(perfil.serviciosOfrecidos || '').split(',').map(s => s.trim()).filter(Boolean)
+      serviciosOfrecidos: parsearServicios(perfil.serviciosOfrecidos)
     });
   } catch (err) {
     console.error('Error PUT /api/sitters/me:', err);
