@@ -55,4 +55,32 @@ router.get('/summary', async (req, res) => {
   }
 });
 
+// PUT /api/profile/me (Actualizar datos editables del usuario, como el distrito)
+router.put('/me', async (req, res) => {
+  const distritoLimpio = (req.body.distrito || '').trim();
+  if (!distritoLimpio) {
+    return res.status(400).json({ error: 'El distrito es obligatorio' });
+  }
+
+  try {
+    await pool.query(
+      'UPDATE usuarios SET distrito = ? WHERE id = ?',
+      [distritoLimpio, req.user.id]
+    );
+
+    const [rows] = await pool.query(
+      'SELECT id, nombre_completo AS nombreCompleto, correo, rol, distrito FROM usuarios WHERE id = ?',
+      [req.user.id]
+    );
+
+    if (rows.length === 0) {
+      return res.status(404).json({ error: 'Usuario no encontrado' });
+    }
+
+    res.json(rows[0]);
+  } catch {
+    res.status(500).json({ error: 'Error al actualizar perfil' });
+  }
+});
+
 export default router;

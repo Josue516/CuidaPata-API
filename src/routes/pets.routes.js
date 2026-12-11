@@ -74,5 +74,47 @@ router.delete('/:id', async (req, res) => {
     res.status(500).json({ error: 'Error al eliminar mascota' });
   }
 });
+// PUT /api/pets/:id (Actualizar edad, tamaño y necesidades especiales)
+router.put('/:id', async (req, res) => {
+  if (!['dueno', 'admin'].includes(req.user.rol)) {
+    return res.status(403).json({ error: 'Solo los dueños pueden editar mascotas' });
+  }
+
+  const { edad, tamano, necesidadesEspeciales } = req.body;
+  if (!['pequeno', 'mediano', 'grande'].includes(tamano)) {
+    return res.status(400).json({ error: 'Tamaño inválido' });
+  }
+
+  const edadSegura = Number(edad);
+  if (isNaN(edadSegura) || edadSegura < 0 || edadSegura > 25) {
+    return res.status(400).json({ error: 'La edad debe estar entre 0 y 25 años' });
+  }
+
+  try {
+    const necesidadesSeguras = (necesidadesEspeciales || '').trim() || 'Ninguna';
+
+    const [updRes] = await pool.query(
+      `UPDATE mascotas
+       SET edad = ?, tamano = ?, necesidades_especiales = ?
+       WHERE id = ? AND dueno_id = ?`,
+      [edadSegura, tamano, necesidadesSeguras, req.params.id, req.user.id]
+    );
+
+    if (updRes.affectedRows === 0) {
+      return res.status(404).json({ error: 'Mascota no encontrada' });
+    }
+
+    const [rows] = await pool.query(
+      `SELECT id, dueno_id AS duenoId, nombre, especie,
+              raza, edad, tamano, necesidades_especiales AS necesidadesEspeciales
+       FROM mascotas WHERE id = ?`,
+      [req.params.id]
+    );
+
+    res.json(rows[0]);
+  } catch {
+    res.status(500).json({ error: 'Error al actualizar mascota' });
+  }
+});
 
 export default router;

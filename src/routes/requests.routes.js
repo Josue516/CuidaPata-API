@@ -7,9 +7,19 @@ router.use(authRequired);
 
 // GET /api/requests
 router.get('/', async (req, res) => {
-  let columna = req.user.rol === 'dueno' ? 's.dueno_id' : 's.cuidador_id';
-  if (req.user.rol === 'admin') {
-    columna = req.query.verComo === 'cuidador' ? 's.cuidador_id' : 's.dueno_id';
+  const modo = String(req.query.verComo || '').trim().toLowerCase();
+  const esAdminViendoTodas = req.user.rol === 'admin' && modo === 'todas';
+
+  let whereClause = '';
+  let params = [];
+
+  if (!esAdminViendoTodas) {
+    let columna = req.user.rol === 'dueno' ? 's.dueno_id' : 's.cuidador_id';
+    if (req.user.rol === 'admin') {
+      columna = modo === 'cuidador' ? 's.cuidador_id' : 's.dueno_id';
+    }
+    whereClause = `WHERE ${columna} = ?`;
+    params = [req.user.id];
   }
 
   try {
@@ -44,9 +54,9 @@ router.get('/', async (req, res) => {
       JOIN usuarios du ON du.id = s.dueno_id
       JOIN usuarios cu ON cu.id = s.cuidador_id
       JOIN mascotas m ON m.id = s.mascota_id
-      WHERE ${columna} = ?
+      ${whereClause}
       ORDER BY s.id DESC`,
-      [req.user.id]
+      params
     );
 
     res.json(rows.map(r => ({ ...r, estaPagado: Boolean(r.estaPagado) })));
@@ -55,6 +65,7 @@ router.get('/', async (req, res) => {
     res.status(500).json({ error: 'Error al obtener solicitudes' });
   }
 });
+
 
 // POST /api/requests (Crea la solicitud con pago retenido en custodia)
 router.post('/', async (req, res) => {
@@ -127,12 +138,14 @@ router.patch('/:id/status', async (req, res) => {
 
     const esDueno = actual.dueno_id === req.user.id;
     const esCuidador = actual.cuidador_id === req.user.id;
+    const esAdmin = req.user.rol === 'admin';
 
     let permitido = false;
     if (esCuidador && actual.estado === 'pendiente' && ['aceptado', 'rechazado'].includes(estado)) permitido = true;
     if (esCuidador && actual.estado === 'aceptado' && estado === 'en_curso') permitido = true;
     if (esCuidador && actual.estado === 'en_curso' && estado === 'completado') permitido = true;
-    if (esDueno && ['pendiente', 'aceptado'].includes(actual.estado) && estado === 'cancelado') permitido = true;
+    if ((esDueno || esAdmin) && ['pendiente', 'aceptado'].includes(actual.estado) && estado === 'cancelado') permitido = true;
+
 
     if (!permitido) {
       return res.status(400).json({ error: `Transición no permitida de ${actual.estado} a ${estado}` });
