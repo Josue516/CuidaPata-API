@@ -47,8 +47,8 @@ router.get('/', async (req, res) => {
     }
 
     if (distrito && distrito.trim() !== '' && distrito.trim().toLowerCase() !== 'todos') {
-      sql += ' AND LOWER(p.distrito) = LOWER(?)';
-      params.push(distrito.trim());
+      sql += ' AND p.distrito LIKE ?';
+      params.push(`%${distrito.trim()}%`);
     }
 
     if (servicio && servicio.trim() !== '' && servicio.trim().toLowerCase() !== 'todos') {
