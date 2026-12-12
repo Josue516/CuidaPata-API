@@ -69,12 +69,18 @@ router.post('/', async (req, res) => {
 });
 
 // PUT /api/pets/:id (Editar edad, tamaño y necesidades especiales)
+// PUT /api/pets/:id (Actualizar todos los datos de la mascota)
 router.put('/:id', async (req, res) => {
   if (!['dueno', 'admin'].includes(req.user.rol)) {
     return res.status(403).json({ error: 'Solo los dueños pueden editar mascotas' });
   }
 
-  const { edad, tamano, necesidadesEspeciales } = req.body;
+  const { nombre, raza, edad, tamano, necesidadesEspeciales } = req.body;
+
+  if (!nombre || !nombre.trim()) {
+    return res.status(400).json({ error: 'El nombre de la mascota es obligatorio' });
+  }
+
   if (!['pequeno', 'mediano', 'grande'].includes(tamano)) {
     return res.status(400).json({ error: 'Tamaño inválido' });
   }
@@ -85,13 +91,14 @@ router.put('/:id', async (req, res) => {
   }
 
   try {
+    const razaSegura = (raza || 'Mestizo').trim() || 'Mestizo';
     const necesidadesSeguras = (necesidadesEspeciales || '').trim() || 'Ninguna';
 
     const [updRes] = await pool.query(
       `UPDATE mascotas
-       SET edad = ?, tamano = ?, necesidades_especiales = ?
+       SET nombre = ?, raza = ?, edad = ?, tamano = ?, necesidades_especiales = ?
        WHERE id = ? AND dueno_id = ?`,
-      [edadSegura, tamano, necesidadesSeguras, req.params.id, req.user.id]
+      [nombre.trim(), razaSegura, edadSegura, tamano, necesidadesSeguras, req.params.id, req.user.id]
     );
 
     if (updRes.affectedRows === 0) {
@@ -113,6 +120,7 @@ router.put('/:id', async (req, res) => {
     res.status(500).json({ error: 'Error al actualizar mascota' });
   }
 });
+
 
 // DELETE /api/pets/:id (Soft Delete: envía la mascota a papelera / inactiva)
 router.delete('/:id', async (req, res) => {
